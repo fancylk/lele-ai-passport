@@ -120,6 +120,7 @@ impl Trigger {
             .spawn(move || {
                 let mut key_held = false;
                 let mut stream_start_time = Instant::now();
+                let mut last_heal = Instant::now() - crate::mic::MIC_HEAL_EVERY;
 
                 loop {
                     match rx.recv_timeout(WATCHDOG_INTERVAL) {
@@ -178,6 +179,14 @@ impl Trigger {
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+
+                    // §七十补 非推流期自愈: 默认输入卡在 BlackHole (上次进程异常残留) → 还原真实麦
+                    if !key_held && last_heal.elapsed() >= crate::mic::MIC_HEAL_EVERY {
+                        last_heal = Instant::now();
+                        if cfg!(target_os = "macos") {
+                            crate::mic::heal_stuck_virtual_default();
+                        }
                     }
 
                     // 看门狗: 仅处理"无停止信号的音频中断"保底超时

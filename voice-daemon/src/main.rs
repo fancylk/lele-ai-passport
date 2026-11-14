@@ -9,6 +9,10 @@
 //!
 //! 用法: lele-voice-daemon run [--config PATH] | doctor | install | uninstall | config-template
 
+// Windows release 版编为 GUI 子系统: 开机自启不挂控制台黑窗。
+// stdio 兜底见 win_init_stdio —— CLI 子命令附着父控制台, run 常驻重定向到日志文件。
+#![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
+
 mod audio;
 mod config;
 mod ime;
@@ -33,8 +37,50 @@ extern "C" fn sig_handler(sig: libc::c_int) {
     std::process::exit(128 + sig);
 }
 
+/// GUI 子系统下的 stdio 兜底 (仅 Windows release 版; debug 版保持控制台便于开发):
+/// - CLI 子命令: 附着父控制台, 终端里输出可见; 附着失败(资源管理器双击)→ NUL 静默。
+/// - run 常驻: stdout/stderr → 日志文件, macOS launchd StandardOutPath 的 Windows 对位
+///   (此前 Windows 端 Run 键启动无重定向, 托盘"打开日志"打开的文件一直是空的)。
+#[cfg(all(target_os = "windows", not(debug_assertions)))]
+fn win_init_stdio(mode_run: bool) {
+    use std::os::windows::io::AsRawHandle;
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX; // (DWORD)-1
+    const STD_OUTPUT_HANDLE: u32 = u32::MAX - 10; // (DWORD)-11
+    const STD_ERROR_HANDLE: u32 = u32::MAX - 11; // (DWORD)-12
+    extern "system" {
+        fn AttachConsole(id: u32) -> i32;
+        fn SetStdHandle(kind: u32, handle: *mut core::ffi::c_void) -> i32;
+    }
+    unsafe {
+        if !mode_run && AttachConsole(ATTACH_PARENT_PROCESS) != 0 {
+            return; // 已附着调用方控制台, std 首次 println 自取控制台句柄
+        }
+        let path = if mode_run {
+            let p = install::log_path();
+            if let Some(dir) = p.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            p
+        } else {
+            std::path::PathBuf::from("NUL")
+        };
+        let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(path) else {
+            return;
+        };
+        let h = f.as_raw_handle() as *mut core::ffi::c_void;
+        std::mem::forget(f); // 句柄交给 std, 进程生命周期内保持打开
+        SetStdHandle(STD_OUTPUT_HANDLE, h);
+        SetStdHandle(STD_ERROR_HANDLE, h);
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    #[cfg(all(target_os = "windows", not(debug_assertions)))]
+    {
+        let mode = args.get(1).map(|s| s.as_str()).unwrap_or("run");
+        win_init_stdio(mode == "run");
+    }
     match args.get(1).map(|s| s.as_str()).unwrap_or("run") {
         "run" => run(&args[2..]),
         "doctor" => install::doctor(),

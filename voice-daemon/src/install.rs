@@ -33,16 +33,56 @@ fn app_dir() -> PathBuf {
 
 #[cfg(target_os = "windows")]
 pub fn run_key_path() -> &'static str {
-    r"Software\Microsoft\Windows\CurrentVersion\Run"
+    // reg.exe 要求完整蜂巢前缀, 缺 HKCU\ 会报"无效项名"
+    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run"
 }
 
 #[cfg(target_os = "windows")]
 pub fn reg_set(path: &str, name: &str, value: &str) -> bool {
-    std::process::Command::new("reg")
-        .args(["add", path, "/v", name, "/t", "REG_SZ", "/d", value, "/f"])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    // Run 键的值含内嵌引号(要给 exe 路径加引号), reg.exe 命令行转义实测不可靠,
+    // 直接走 advapi32 (path 须为 HKCU\<subkey>)
+    type Hkey = usize;
+    const HKEY_CURRENT_USER: Hkey = 0x8000_0001;
+    const REG_SZ: u32 = 1;
+    const REG_OPTION_NON_VOLATILE: u32 = 0;
+    const KEY_ALL_ACCESS: u32 = 0xF003F;
+    #[repr(C)]
+    struct SecurityAttributes {
+        nLength: u32,
+        lpSecurityDescriptor: *mut core::ffi::c_void,
+        bInheritHandle: i32,
+    }
+    extern "system" {
+        fn RegCreateKeyExW(
+            hKey: Hkey, lpSubKey: *const u16, Reserved: u32, lpClass: *const u16,
+            dwOptions: u32, samDesired: u32, lpSecurityAttributes: *mut SecurityAttributes,
+            phkResult: *mut Hkey, lpdwDisposition: *mut u32,
+        ) -> i32;
+        fn RegSetValueExW(
+            hKey: Hkey, lpValueName: *const u16, Reserved: u32, dwType: u32,
+            lpData: *const u8, cbData: u32,
+        ) -> i32;
+        fn RegCloseKey(hKey: Hkey) -> i32;
+    }
+    let Some(sub) = path.strip_prefix("HKCU\\") else { return false };
+    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+    let sub_w = wide(sub);
+    let name_w = wide(name);
+    let val_w = wide(value);
+    let cb = (val_w.len() * 2) as u32;
+    unsafe {
+        let mut hkey: Hkey = 0;
+        if RegCreateKeyExW(
+            HKEY_CURRENT_USER, sub_w.as_ptr(), 0, std::ptr::null(),
+            REG_OPTION_NON_VOLATILE, KEY_ALL_ACCESS, std::ptr::null_mut(),
+            &mut hkey, std::ptr::null_mut(),
+        ) != 0 {
+            return false;
+        }
+        let ok = RegSetValueExW(hkey, name_w.as_ptr(), 0, REG_SZ, val_w.as_ptr().cast(), cb) == 0;
+        RegCloseKey(hkey);
+        ok
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -433,7 +473,7 @@ fn doctor_windows() {
     let (cfg, path) = crate::config::load(&[]);
     println!("── lele-voice-daemon doctor (Windows) ──");
     println!("二进制: {}", std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default());
-    let run_key = format!("HKCU\\{}", run_key_path());
+    let run_key = run_key_path().to_string();
     let ok = std::process::Command::new("reg")
         .args(["query", &run_key, "/v", "LeleVoice"])
         .output()

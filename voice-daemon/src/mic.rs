@@ -229,6 +229,99 @@ use std::sync::atomic::{AtomicU32, Ordering};
         }
     }
     
+    /// §七十补: 判断名称是否虚拟设备 (占住"跟随系统默认"语义的 Only 允许占用者)
+    fn is_virtual_name(name: &str) -> bool {
+        name.to_lowercase().contains("blackhole")
+    }
+
+    /// §七十补 自愈: 非推流状态下, 若系统默认输入卡在虚拟设备 (上次进程被 SIGKILL/
+    /// 崩溃导致 switch-restore 失配, 或被手动误设), 自动切回第一个真实麦克风.
+    /// 推流期间 (trigger 持有切麦) 不动. 返回是否执行了自愈.
+    pub const MIC_HEAL_EVERY: std::time::Duration = std::time::Duration::from_secs(4);
+
+    pub fn heal_stuck_virtual_default() -> bool {
+        let Some(cur_id) = get_default_input_device() else { return false };
+        let Some(cur_name) = get_device_name(cur_id) else { return false };
+        if !is_virtual_name(&cur_name) {
+            return false;
+        }
+        if let Some((real_id, real_name)) = find_first_real_input() {
+            if set_default_input_device(real_id) {
+                crate::logi!("[audio] 自愈: 默认输入卡在虚拟设备 ({}), 已还原真实麦克风 {}",
+                             cur_name, real_name);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// §七十补: 找第一个非虚拟的真实输入设备 (优先内置 MacBook Pro 麦克风).
+    /// 枚举必须走 kAudioHardwarePropertyDevices (设备 ID 非顺序编号, 不能 1..64 遍历!)
+    pub fn find_first_real_input() -> Option<(AudioDeviceID, String)> {
+        let addr = AudioObjectPropertyAddress {
+            mSelector: K_AUDIO_HARDWARE_PROPERTY_DEVICES,
+            mScope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+            mElement: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+        };
+        let mut size = 0u32;
+        if unsafe {
+            AudioObjectGetPropertyDataSize(
+                K_AUDIO_OBJECT_SYSTEM_OBJECT,
+                &addr,
+                0,
+                std::ptr::null(),
+                &mut size,
+            )
+        } != 0
+        {
+            return None;
+        }
+        let count = size as usize / std::mem::size_of::<AudioDeviceID>();
+        let mut devices = vec![0 as AudioDeviceID; count];
+        if unsafe {
+            AudioObjectGetPropertyData(
+                K_AUDIO_OBJECT_SYSTEM_OBJECT,
+                &addr,
+                0,
+                std::ptr::null(),
+                &mut size,
+                devices.as_mut_ptr() as *mut _,
+            )
+        } != 0
+        {
+            return None;
+        }
+
+        let mut fallback = None;
+        for dev in devices {
+            let Some(name) = get_device_name(dev) else { continue };
+            let lower = name.to_lowercase();
+            // 排除虚拟/非物理收音设备
+            if lower.contains("blackhole") || lower.contains("transcriptions") {
+                continue;
+            }
+            let stream_addr = AudioObjectPropertyAddress {
+                mSelector: K_AUDIO_DEVICE_PROPERTY_STREAMS,
+                mScope: K_AUDIO_OBJECT_PROPERTY_SCOPE_INPUT,
+                mElement: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+            };
+            let mut stm_size = 0u32;
+            if unsafe { AudioObjectGetPropertyDataSize(dev, &stream_addr, 0, std::ptr::null(), &mut stm_size) } != 0
+                || stm_size == 0
+            {
+                continue; // 无输入流
+            }
+            let entry = (dev, name.clone());
+            if lower.contains("macbook") {
+                return Some(entry); // 内置麦优先
+            }
+            if fallback.is_none() {
+                fallback = Some(entry);
+            }
+        }
+        fallback
+    }
+
     /// 麦克风按需动态热切换器
     pub struct MicSwitcher {
         saved_device: Mutex<Option<(AudioDeviceID, String)>>,
@@ -255,6 +348,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
                 return true;
             }
     
+            // §七十补: 切换前若默认输入卡在虚拟设备 (上次异常残留), 先自愈到真实麦,
+            // 保证 pre-device 是真实麦克风 → 推流结束能正确还原, 不再卡死
+            heal_stuck_virtual_default();
+
             let Some(current_id) = get_default_input_device() else {
                 crate::logi!("[audio] 获取当前系统默认麦克风失败, 跳过切换");
                 return false;
@@ -377,6 +474,8 @@ mod imp {
 }
 
 pub use imp::cleanup_mic_on_exit;
+pub use imp::heal_stuck_virtual_default;
+pub use imp::MIC_HEAL_EVERY;
 pub use imp::get_default_input_device;
 pub use imp::get_device_name;
 pub use imp::find_input_device_by_hint;

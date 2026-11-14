@@ -22,6 +22,7 @@ mod imp {
     extern "C" {
         fn CGEventCreateKeyboardEvent(src: *const c_void, key: u16, down: bool) -> *mut c_void;
         fn CGEventSetFlags(ev: *mut c_void, flags: u64);
+        fn CGEventGetFlags(ev: *mut c_void) -> u64;
         fn CGEventPost(tap: u32, ev: *mut c_void);
     }
 
@@ -44,14 +45,22 @@ mod imp {
             super::Injector { flag }
         }
 
+        fn is_modifier(key: u16) -> bool {
+            matches!(key, 63 | 59 | 58 | 55 | 56) // Fn/Ctrl/Alt/Cmd/Shift
+        }
+
         fn post(&self, keycode: u16, down: bool) {
             unsafe {
                 let ev = CGEventCreateKeyboardEvent(std::ptr::null(), keycode, down);
                 if ev.is_null() {
                     return;
                 }
-                if self.flag != 0 {
-                    CGEventSetFlags(ev, self.flag);
+                // b929a38 实测基准: 修饰键(Fn 63 等)保持事件原生 flags, 纯 keycode 即可;
+                // 仅普通键(如空格 49)附加持有的修饰标志位(base|flag).
+                // §七十补2 教训: 给 Fn 强加 0x0080_0000 会走系统 Globe 组合键语义, 微信不认 up.
+                if !Self::is_modifier(keycode) && self.flag != 0 {
+                    let base = CGEventGetFlags(ev);
+                    CGEventSetFlags(ev, base | self.flag);
                 }
                 CGEventPost(K_CG_HID_EVENT_TAP, ev);
                 CFRelease(ev);
@@ -172,7 +181,9 @@ pub fn mod_flag(spec: &str) -> Result<(u64, Vec<u16>), String> {
         match m.trim().to_lowercase().as_str() {
             "" => {}
             #[cfg(target_os = "macos")]
-            "fn" => flag |= 0x0040_0000, // kCGEventFlagMaskSecondaryFn
+            // §七十教训: 微信输入法精准校验 NX_SECONDARYFNMASK (IOLLEvent.h 0x0080_0000),
+            // 文档值 kCGEventFlagMaskSecondaryFn 0x0040_0000 会被无视 (b929a38 实测踩坑, 今日重构复踩)
+            "fn" => flag |= 0x0080_0000,
             #[cfg(target_os = "macos")]
             "ctrl" => {
                 flag |= 0x0004_0000;
