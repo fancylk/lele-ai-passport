@@ -210,11 +210,26 @@ pub fn run_key_path() -> &'static str {
 fn config_value(text: &str, key: &str) -> Option<String> {
     for line in text.lines() {
         let t = line.trim();
-        if let Some(rest) = t.strip_prefix(&format!("{key} ")) {
-            return Some(rest.trim().trim_matches('"').to_string());
+        // 兼容 `key = "v"  # 注释` / `key="v"` 两种写法 (带空格的 = 和行内注释都要剥掉,
+        // 否则 host/token 拿到整段垃圾, send_to 解析失败 → RPC 恒静默失败)
+        let rest = if let Some(r) = t.strip_prefix(&format!("{key} ")) {
+            r.trim().strip_prefix('=').unwrap_or(r.trim()).trim()
+        } else if let Some(r) = t.strip_prefix(&format!("{key}=")) {
+            r.trim()
+        } else {
+            continue;
+        };
+        // 引号值: 取首个成对引号内内容 (引号外行内注释自然忽略)
+        if let Some(end) = rest.strip_prefix('"').and_then(|s| s.find('"')) {
+            return Some(rest[1..1 + end].to_string());
         }
-        if t.starts_with(&format!("{key}=")) {
-            return Some(t[key.len() + 1..].trim().trim_matches('"').to_string());
+        // 裸值: 剥 # 行内注释
+        let v = match rest.split_once('#') {
+            Some((head, _)) => head.trim_end(),
+            None => rest,
+        };
+        if !v.is_empty() {
+            return Some(v.to_string());
         }
     }
     None
@@ -229,21 +244,23 @@ fn relay_rpc(payload: &str, timeout: f64) -> Option<String> {
     let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
     sock.set_read_timeout(Some(std::time::Duration::from_secs_f64(timeout))).ok()?;
     sock.send_to(msg.as_bytes(), (host.as_str(), 9761)).ok()?;
-    let mut buf = [0u8; 64];
+    // 64B 会截断 RST 花名册 (两台主机 JSON 实测 81B+, UDP recv 静默截断 → JSON 解析
+    // 恒失败 → 列表恒空), 放大到 4KB
+    let mut buf = vec![0u8; 4096];
     let n = sock.recv(&mut buf).ok()?;
     Some(String::from_utf8_lossy(&buf[..n]).to_string())
 }
 
-fn set_target_async(target: &'static str, state: Arc<TrayState>) {
+fn set_target_async(target: String, state: Arc<TrayState>) {
     std::thread::Builder::new()
         .name("tset".into())
         .spawn(move || {
             let resp = relay_rpc(&format!("TSET$TOKEN@{target}"), 1.5);
             if resp.as_deref().map(|r| r.starts_with("TSET_OK")).unwrap_or(false) {
-                *state.target.lock().unwrap() = Some(target.to_string());
+                *state.target.lock().unwrap() = Some(target.clone());
                 crate::notify::send("target", "乐乐语音桥", &format!("语音目标已切到 {target}"));
             } else {
-                crate::notify::send("target", "乐乐语音桥", "目标切换失败 (中转无响应)");
+                crate::notify::send("target", "乐乐语音桥", "目标切换失败 (中转无响应或目标离线)");
             }
         })
         .ok();
@@ -494,6 +511,14 @@ unsafe fn show_menu(ctx: &TrayCtx) {
             PostQuitMessage(0);
         }
         ID_QUIT => PostQuitMessage(0),
+        // 主机行 (500+i): 点选切换语音目标 (TSET@tag 直发中转); 112: 手动刷新花名册
+        ID_ROSTER_REFRESH => query_roster_async(ctx.state.clone()),
+        id if id >= 500 => {
+            let roster = ROSTER.lock().unwrap().clone();
+            if let Some((tag, _, _)) = roster.get(id - 500) {
+                set_target_async(tag.clone(), ctx.state.clone());
+            }
+        }
         _ => {}
     }
 }

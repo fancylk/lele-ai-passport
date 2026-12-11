@@ -447,19 +447,385 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 #[cfg(not(target_os = "macos"))]
 mod imp {
-    pub struct MicSwitcher;
+    //! Windows: IMMDeviceEnumerator 枚举 + 未公开 IPolicyConfig::SetDefaultEndpoint
+    //! (vtable[13]) 热切系统默认输入, 三个 role 全切 —— 移植自
+    //! tools/voice_receiver.py WinDefaultMicSwitcher (2026-10-21 实测有效, WeType 跟随系统默认麦).
+    //! 纯 FFI 零依赖, COM 失败仅记日志并降级, 不影响收流.
 
-    impl MicSwitcher {
-        pub fn new(_enabled: bool) -> Self {
-            MicSwitcher
-        }
-        pub fn switch_to_target(&self, _target: &str) {
-            crate::logi!("[mic] Windows 端暂不自动切换系统默认麦克风 (微信输入法固定选 CABLE Output)");
-        }
-        pub fn restore(&self) {}
+    use std::sync::Mutex;
+
+    type Com = *mut core::ffi::c_void;
+    type HRESULT = i32;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Guid {
+        d1: u32,
+        d2: u16,
+        d3: u16,
+        d4: [u8; 8],
     }
 
-    pub fn cleanup_mic_on_exit() {}
+    const CLSID_MMDEVICE_ENUMERATOR: Guid = Guid { d1: 0xBCDE0395, d2: 0xE52F, d3: 0x467C, d4: [0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E] };
+    const IID_IMMDEVICE_ENUMERATOR: Guid = Guid { d1: 0xA95664D2, d2: 0x9614, d3: 0x4F35, d4: [0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6] };
+    const CLSID_POLICY_CONFIG_CLIENT: Guid = Guid { d1: 0x870AF99C, d2: 0x171D, d3: 0x4F9E, d4: [0xAF, 0x0D, 0xE6, 0x3D, 0xF4, 0x0C, 0x2B, 0xC9] };
+    const IID_IPOLICY_CONFIG: Guid = Guid { d1: 0xF8679F50, d2: 0x850A, d3: 0x41CF, d4: [0x9C, 0x72, 0x43, 0x0F, 0x29, 0x02, 0x90, 0xC8] };
+    // PKEY_Device_FriendlyName = {a45c254e-df1c-4efd-8020-67d146a850e0}, pid 14
+    const PKEY_DEVICE_FRIENDLYNAME: Guid = Guid { d1: 0xA45C254E, d2: 0xDF1C, d3: 0x4EFD, d4: [0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8, 0x50, 0xE0] };
+
+    #[repr(C)]
+    struct PropKey {
+        fmtid: Guid,
+        pid: u32,
+    }
+
+    #[repr(C)]
+    struct PropVariant {
+        vt: u16,
+        r1: u16,
+        r2: u16,
+        r3: u16,
+        pwsz: *const u16,
+    }
+
+    extern "system" {
+        fn CoInitializeEx(reserved: Com, mode: u32) -> HRESULT;
+        fn CoCreateInstance(clsid: *const Guid, outer: Com, clsctx: u32, iid: *const Guid, out: *mut Com) -> HRESULT;
+        fn CoTaskMemFree(p: Com);
+        fn PropVariantClear(pv: *mut PropVariant) -> HRESULT;
+    }
+
+    const COINIT_APARTMENTTHREADED: u32 = 2;
+    const CLSCTX_INPROC_SERVER: u32 = 1;
+    // vtable 槽位 (与 Python 版逐位对齐, 实测口径): IMMDeviceEnumerator
+    // [3]=EnumAudioEndpoints [4]=GetDefaultAudioEndpoint; IMMDevice
+    // [4]=OpenPropertyStore [5]=GetId; IPropertyStore [5]=GetValue;
+    // IMMDeviceCollection [3]=GetCount [4]=Item; IPolicyConfig [13]=SetDefaultEndpoint.
+    const VT_ENUM_ENUMENDPOINTS: usize = 3;
+    const VT_ENUM_GETDEFAULT: usize = 4;
+    const VT_DEV_OPENSTORE: usize = 4;
+    const VT_DEV_GETID: usize = 5;
+    const VT_STORE_GETVALUE: usize = 5;
+    const VT_COLL_GETCOUNT: usize = 3;
+    const VT_COLL_ITEM: usize = 4;
+    const VT_OBJ_RELEASE: usize = 2;
+    const VT_POLICY_SETDEFAULT: usize = 13;
+
+    const E_CAPTURE: i32 = 1; // dataflow: eCapture
+    const E_CONSOLE: i32 = 0; // role: eConsole
+    const DEVICE_STATE_ACTIVE: u32 = 1;
+    const STGM_READ: i32 = 0;
+
+    unsafe fn call0(o: Com, i: usize) -> HRESULT {
+        // 对象首槽是 vtable 指针, 先解引用再按槽位取函数指针 (少一次解引用 = 调对象数据 = AV)
+        let vtbl = *(o as *mut *mut Com);
+        let f: extern "system" fn(Com) -> HRESULT = core::mem::transmute(vtbl.add(i).read());
+        f(o)
+    }
+    unsafe fn call1<A1>(o: Com, i: usize, a1: A1) -> HRESULT {
+        // 对象首槽是 vtable 指针, 先解引用再按槽位取函数指针 (少一次解引用 = 调对象数据 = AV)
+        let vtbl = *(o as *mut *mut Com);
+        let f: extern "system" fn(Com, A1) -> HRESULT = core::mem::transmute(vtbl.add(i).read());
+        f(o, a1)
+    }
+    unsafe fn call2<A1, A2>(o: Com, i: usize, a1: A1, a2: A2) -> HRESULT {
+        // 对象首槽是 vtable 指针, 先解引用再按槽位取函数指针 (少一次解引用 = 调对象数据 = AV)
+        let vtbl = *(o as *mut *mut Com);
+        let f: extern "system" fn(Com, A1, A2) -> HRESULT = core::mem::transmute(vtbl.add(i).read());
+        f(o, a1, a2)
+    }
+    unsafe fn call3<A1, A2, A3>(o: Com, i: usize, a1: A1, a2: A2, a3: A3) -> HRESULT {
+        // 对象首槽是 vtable 指针, 先解引用再按槽位取函数指针 (少一次解引用 = 调对象数据 = AV)
+        let vtbl = *(o as *mut *mut Com);
+        let f: extern "system" fn(Com, A1, A2, A3) -> HRESULT = core::mem::transmute(vtbl.add(i).read());
+        f(o, a1, a2, a3)
+    }
+
+    /// COM 对象 RAII: 析构 Release (vtable[2])
+    struct ComObj(Com);
+    impl ComObj {
+        fn get(&self) -> Com {
+            self.0
+        }
+    }
+    impl Drop for ComObj {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = call0(self.0, VT_OBJ_RELEASE);
+                }
+            }
+        }
+    }
+
+    fn ensure_com() {
+        unsafe {
+            // S_FALSE / RPC_E_CHANGED_MODE 都继续 —— 该线程已初始化过即可用
+            let _ = CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED);
+        }
+    }
+
+    fn co_create(clsid: &Guid, iid: &Guid) -> Option<ComObj> {
+        unsafe {
+            let mut out: Com = std::ptr::null_mut();
+            if CoCreateInstance(clsid, std::ptr::null_mut(), CLSCTX_INPROC_SERVER, iid, &mut out) == 0 {
+                Some(ComObj(out))
+            } else {
+                None
+            }
+        }
+    }
+
+    fn read_wide(p: *const u16) -> String {
+        let mut v = Vec::new();
+        let mut i = 0usize;
+        unsafe {
+            loop {
+                let c = *p.add(i);
+                if c == 0 {
+                    break;
+                }
+                v.push(c);
+                i += 1;
+            }
+        }
+        String::from_utf16_lossy(&v)
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// (endpoint id, friendly name)
+    fn device_info(dev: Com) -> Option<(String, String)> {
+        unsafe {
+            let mut store: Com = std::ptr::null_mut();
+            if call2(dev, VT_DEV_OPENSTORE, STGM_READ, &mut store) != 0 || store.is_null() {
+                return None;
+            }
+            let store = ComObj(store);
+            let mut pv = PropVariant { vt: 0, r1: 0, r2: 0, r3: 0, pwsz: std::ptr::null() };
+            let key = PropKey { fmtid: PKEY_DEVICE_FRIENDLYNAME, pid: 14 };
+            if call2(store.get(), VT_STORE_GETVALUE, &key, &mut pv) != 0 {
+                return None;
+            }
+            let name = if pv.pwsz.is_null() { "?".into() } else { read_wide(pv.pwsz) };
+            let _ = PropVariantClear(&mut pv);
+            let mut idp: *const u16 = std::ptr::null();
+            if call1(dev, VT_DEV_GETID, &mut idp) != 0 || idp.is_null() {
+                return None;
+            }
+            let id = read_wide(idp);
+            CoTaskMemFree(idp as Com);
+            Some((id, name))
+        }
+    }
+
+    fn enum_capture() -> Option<Vec<(String, String)>> {
+        ensure_com();
+        let enumr = co_create(&CLSID_MMDEVICE_ENUMERATOR, &IID_IMMDEVICE_ENUMERATOR)?;
+        let mut coll: Com = std::ptr::null_mut();
+        unsafe {
+            if call3(enumr.get(), VT_ENUM_ENUMENDPOINTS, E_CAPTURE, DEVICE_STATE_ACTIVE, &mut coll) != 0
+                || coll.is_null()
+            {
+                return None;
+            }
+        }
+        let coll = ComObj(coll);
+        let mut n: u32 = 0;
+        unsafe {
+            if call1(coll.get(), VT_COLL_GETCOUNT, &mut n) != 0 {
+                return None;
+            }
+        }
+        let mut out = Vec::new();
+        for i in 0..n {
+            unsafe {
+                let mut dev: Com = std::ptr::null_mut();
+                if call2(coll.get(), VT_COLL_ITEM, i, &mut dev) == 0 && !dev.is_null() {
+                    let d = ComObj(dev);
+                    if let Some(info) = device_info(d.get()) {
+                        out.push(info);
+                    }
+                }
+            }
+        }
+        Some(out)
+    }
+
+    pub(crate) fn default_capture() -> Option<(String, String)> {
+        ensure_com();
+        let enumr = co_create(&CLSID_MMDEVICE_ENUMERATOR, &IID_IMMDEVICE_ENUMERATOR)?;
+        let mut dev: Com = std::ptr::null_mut();
+        unsafe {
+                if call3(enumr.get(), VT_ENUM_GETDEFAULT, E_CAPTURE, E_CONSOLE, &mut dev) != 0
+                || dev.is_null()
+            {
+                return None;
+            }
+        }
+        let dev = ComObj(dev);
+        device_info(dev.get())
+    }
+
+    /// IPolicyConfig::SetDefaultEndpoint, 三个 role 全切 (Python 同款)
+    fn set_default_endpoint(id: &str) -> Result<(), String> {
+        ensure_com();
+        let pc = co_create(&CLSID_POLICY_CONFIG_CLIENT, &IID_IPOLICY_CONFIG)
+            .ok_or("CPolicyConfigClient 创建失败")?;
+        let wide = to_wide(id);
+        for role in 0..=2i32 {
+            let hr = unsafe { call2(pc.get(), VT_POLICY_SETDEFAULT, wide.as_ptr(), role) };
+            if hr != 0 {
+                return Err(format!("SetDefaultEndpoint role={role} hr={hr:#x}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// VB-Cable 两侧名字不同: 播放端 "CABLE Input" / 录音端 "CABLE Output".
+    /// 配置里的 target 是播放端名 (与 Mac "BlackHole 2ch" 同名不同侧), 切麦时先
+    /// 原名匹配, 再试 Input→Output 对位.
+    fn candidate_hints(hint: &str) -> Vec<String> {
+        let mut v = vec![hint.to_string()];
+        let swapped = hint.replace("Input", "Output");
+        if swapped != hint {
+            v.push(swapped);
+        }
+        v
+    }
+
+    fn is_virtual_name(name: &str) -> bool {
+        let n = name.to_lowercase();
+        n.contains("cable") || n.contains("virtual")
+    }
+
+    /// 进程退出安全恢复钩子 (信号/atexit 路径; Arc Drop 之外的兜底)
+    static GLOBAL_SAVED: Mutex<Option<String>> = Mutex::new(None);
+
+    /// 麦克风按需动态热切换器
+    pub struct MicSwitcher {
+        saved: Mutex<Option<(String, String)>>, // (endpoint id, name)
+        enabled: bool,
+    }
+
+    impl MicSwitcher {
+        pub fn new(enabled: bool) -> Self {
+            Self { saved: Mutex::new(None), enabled }
+        }
+
+        /// 切换到目标虚拟麦克风录音端 (如 "CABLE Output")
+        pub fn switch_to_target(&self, target_hint: &str) -> bool {
+            if !self.enabled {
+                return false;
+            }
+            let mut saved = self.saved.lock().unwrap();
+            if saved.is_some() {
+                return true; // 已处于切麦状态, 幂等
+            }
+            let Some(devs) = enum_capture() else {
+                crate::logi!("[mic] 枚举录音端点失败, 跳过切麦");
+                return false;
+            };
+            let hints = candidate_hints(target_hint);
+            let target = devs.iter().find(|(_, name)| {
+                hints.iter().any(|h| name.to_lowercase().contains(&h.to_lowercase()))
+            });
+            let Some((tid, tname)) = target else {
+                crate::logi!("[mic] 未找到目标麦克风 '{}' (候选 {:?}), 跳过切麦", target_hint, hints);
+                return false;
+            };
+            let cur = default_capture();
+            if cur.as_ref().map(|(id, _)| id == tid).unwrap_or(false) {
+                return true; // 已是目标设备, 不切不暂存
+            }
+            if let Err(e) = set_default_endpoint(tid) {
+                crate::logi!("[mic] 切换默认麦克风失败(忽略, 继续收流): {e}");
+                return false;
+            }
+            crate::logi!(
+                "[mic] 🎙 动态切换系统默认麦克风: {} -> {}",
+                cur.as_ref().map(|(_, n)| n.as_str()).unwrap_or("?"),
+                tname
+            );
+            match cur {
+                Some((id, name)) => {
+                    *saved = Some((id.clone(), name));
+                    *GLOBAL_SAVED.lock().unwrap() = Some(id);
+                }
+                None => {
+                    *saved = Some((String::new(), "无默认设备".into()));
+                }
+            }
+            true
+        }
+
+        pub fn restore(&self) {
+            let saved = { self.saved.lock().unwrap().take() };
+            restore_saved(saved);
+        }
+    }
+
+    fn restore_saved(saved: Option<(String, String)>) {
+        let Some((id, name)) = saved else { return };
+        if id.is_empty() {
+            return;
+        }
+        match set_default_endpoint(&id) {
+            Ok(()) => {
+                crate::logi!("[mic] 🎙 恢复系统默认麦克风 -> {name}");
+                *GLOBAL_SAVED.lock().unwrap() = None;
+            }
+            Err(e) => crate::logi!("[mic] 恢复默认麦克风失败: {e}"),
+        }
+    }
+
+    impl Drop for MicSwitcher {
+        fn drop(&mut self) {
+            self.restore();
+        }
+    }
+
+    pub fn cleanup_mic_on_exit() {
+        let Some(id) = GLOBAL_SAVED.lock().unwrap().take() else { return };
+        if id.is_empty() {
+            return;
+        }
+        match set_default_endpoint(&id) {
+            Ok(()) => crate::logi!("[mic] 进程退出, 已紧急自愈还原系统默认麦克风"),
+            Err(e) => crate::logi!("[mic] 退出还原默认麦克风失败: {e}"),
+        }
+    }
+
+    /// §七十补对位 自愈: 非推流状态下默认输入卡在 VB-Cable (上次进程被强杀导致
+    /// switch-restore 失配, 或被手动误设) → 自动切回第一个真实麦克风.
+    pub const MIC_HEAL_EVERY: std::time::Duration = std::time::Duration::from_secs(4);
+
+    pub fn heal_stuck_virtual_default() -> bool {
+        let Some((cur_id, cur_name)) = default_capture() else { return false };
+        if !is_virtual_name(&cur_name) {
+            return false;
+        }
+        let Some(devs) = enum_capture() else { return false };
+        // 优先名字带"麦克风/microphone"的真实设备, 退而求第一个非虚拟
+        let real = devs
+            .iter()
+            .filter(|(_, name)| !is_virtual_name(name))
+            .find(|(_, name)| {
+                let n = name.to_lowercase();
+                n.contains("麦克风") || n.contains("microphone") || n.contains("mic")
+            })
+            .or_else(|| devs.iter().find(|(_, name)| !is_virtual_name(name)));
+        let Some((rid, rname)) = real else { return false };
+        match set_default_endpoint(rid) {
+            Ok(()) => {
+                crate::logi!("[mic] 自愈: 默认输入卡在虚拟设备 ({}), 已还原真实麦克风 {}", cur_name, rname);
+                true
+            }
+            Err(_) => false,
+        }
+    }
 
     /// doctor 用: Windows 端暂无默认输入设备枚举
     pub fn get_default_input_device() -> Option<u32> {
@@ -480,3 +846,24 @@ pub use imp::get_default_input_device;
 pub use imp::get_device_name;
 pub use imp::find_input_device_by_hint;
 pub use imp::MicSwitcher;
+
+#[cfg(all(test, not(target_os = "macos")))]
+mod win_tests {
+    /// 真机往返测试: 切默认麦到 CABLE Output → 验证 → 还原 (改动系统默认输入, 秒级)
+    #[test]
+    fn test_switch_roundtrip() {
+        let before = super::imp::default_capture().expect("应能读到默认输入设备");
+        println!("before: {:?}", before);
+        assert!(!before.1.to_lowercase().contains("cable"), "测试前提: 默认输入不是 CABLE");
+        let s = super::imp::MicSwitcher::new(true);
+        // hint 是播放端名 "CABLE Input", 应自动对位录音端 "CABLE Output"
+        assert!(s.switch_to_target("CABLE Input"), "switch_to_target 应成功");
+        let during = super::imp::default_capture().expect("切换后应能读到默认输入");
+        println!("during: {:?}", during);
+        assert!(during.1.to_lowercase().contains("cable"), "推流期默认输入应为 CABLE, 实际 {:?}", during.1);
+        s.restore();
+        let after = super::imp::default_capture().expect("还原后应能读到默认输入");
+        println!("after: {:?}", after);
+        assert!(!after.1.to_lowercase().contains("cable"), "还原后默认输入不应是 CABLE");
+    }
+}

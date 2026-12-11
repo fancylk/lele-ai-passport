@@ -261,3 +261,33 @@ CABLE Output——重启接收器或到 mmsys.cpl 手动改回即可；正常停
 **后续根治方向**：UDP 打洞直连（移植 macos-daemon net.rs 的 SRCQ/PNCH/PNCHA），
 绕开中转跳，从源头降抖动。
 
+## 十二、§七十九 Windows 端五修复 + 默认麦热切换移植（2026-11-16，tyz86 台式机）
+
+**上线即全通**：本节落地后 21:48 首次说话即出字（切麦→232kbps→收尾上屏，日志为证）。
+
+1. **mic.rs Windows 编译破坏**（§七十补4 遗留）：macOS imp 新增 `heal_stuck_virtual_default`/
+   `MIC_HEAL_EVERY` 但重导出未门控，Windows 占位没有这两符号 → 构建失败。补占位实现。
+2. **默认麦热切换移植**（本节主菜）：Rust 化时 Windows 侧 mic.rs 是 no-op 占位，而微信输入法
+   语音跟随**系统默认输入**——症状=工牌按键调起面板、音频 232kbps 正常到达、但零识别出字
+   （WeType 在听物理"麦克风阵列"）。把 Python 版 `WinDefaultMicSwitcher` 完整移植为 Rust：
+   IMMDeviceEnumerator 枚举 + 未公开 IPolicyConfig::SetDefaultEndpoint(vtable[13]) 三 role 全切；
+   推流开始切默认麦到 CABLE Output、结束还原物理麦、非推流期 4s 自愈"卡在虚拟麦"。
+   真机往返测试 `麦克风阵列→CABLE Output→麦克风阵列` 通过（`cargo test test_switch_roundtrip`）。
+   **移植坑：COM vtable 调用要先解引用对象首槽拿到 vtable 指针再按槽取函数**（少一次解引用
+   = 调对象数据 = AV）；槽位口径与 Python 版逐位对齐（dev[4]=OpenPropertyStore dev[5]=GetId）。
+   注意配置 target 是播放端名 "CABLE Input"，切麦时自动对位录音端 "CABLE Output"。
+3. **tray.rs 三修复**（§七十托盘三连）：
+   - RQST 花名册 UDP recv 缓冲仅 64B，中转两台主机的 RST JSON 实测 81~145B → 静默截断 →
+     JSON 恒解析失败 → "在线主机"恒空。放大到 4KB。
+   - `config_value` 处理不了 `key = "v"  # 注释`（带空格的 = 和行内注释都没剥），
+     host/token 拿到整段垃圾 → RPC 恒静默失败 → 语音目标也恒"未设置"。重写解析。
+   - `show_menu` 命令分发缺主机行(500+i)与刷新按钮分支，`set_target_async` 从未被调用
+     （死代码）→ 菜单写"点选切换"但点击无效。补 TSET@tag 分发 + 刷新接线。
+4. **托盘现状**：在线主机列表/点选切换/刷新均可用；`语音目标: pc` 与中转一致。
+5. **工牌侧待办**（OTA 通道，需 Mac）：工牌 `/target.txt` 仍记 "mac"（开机页只在文件缺失时
+   弹出，重启不会重问；且 voice_bridge 每次启动向中转声明 TSET@mac，Mac 守护在线时会抢目标）。
+   在 Mac 上跑 `bash scripts/ota_reask_target.sh`（只发布 target.txt="ask"，不动固件）→
+   工牌下次开机自动 OTA → 重启 → 重弹 Mac/Windows 选择页 → 选 Windows 即完成语义闭环。
+   （本台式机无服务器 SSH 凭据，该步只能在 Mac 做。）
+
+
