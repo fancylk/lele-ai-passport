@@ -266,6 +266,8 @@ def run(display=None):
                         ui.battery_pct, _ = battery.get_info()
                     except Exception:
                         pass
+                    # 先清电量区再画: 字串变短 (100%→99%) 不清会留 "%" 残影
+                    display.fill_rect(168, 8, 72, 20, C_BAR)
                     draw_string_cn(display, "%d%%" % ui.battery_pct, 174, 10, C_YELLOW, C_BAR)
                     # 状态行低频补偿刷新: 收尾宽限到期转待机/远端状态变化能上屏
                     ui.line(Y_STATUS, ui._status_text(connected, stream_ok, voice),

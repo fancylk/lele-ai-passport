@@ -40,6 +40,22 @@ Mac 侧 `--relay` 模式每 5s 也 PING，统计行显示本机→中转 RTT + �
 | DOUT（播放） | 2 | 本应用不用（扬声器静音防啸叫） |
 | I2C SDA/SCL | 10 / 7 | ES8311=0x18, CW2017=0x63 |
 
+## CW2017 电量计（battery.py，§七十补5）
+
+语义逐条对齐官方 `bsp_battery.c`（FoloToy ai-passport）——**CW2015 通用写法≠CW2017**，
+旧版漏写电池 profile 是电量失真的根源：
+
+- **电池 profile**：0x10 起 **80 字节**（万锂 500mAh profile2 XIL40X 20261020，与官方
+  `assets/battery/wanli-500mah-profile2-xil40x-20261020.txt` 逐字节一致），须在**睡眠态**
+  （CONFIG 0x08=0xF0）写入；读回校验后置 UPDATE_FLAG（0x0B bit7），再 0x30→0x00 重启激活。
+  开机校验：flag 在+内容一致→只确保激活态，不重写。不写 profile = 芯片按内部默认电芯参数
+  算 SOC → 数值严重失真。
+- **SOC**：0x04 高字节=整数%，低字节=1/256%；**>100=未就绪**（首次计算中/冷启动读 0xFF），
+  不采信，沿用上次缓存。
+- **VCELL**：0x02，14bit（`&0x3FFF`），LSB=**312.5µV**（CW2015 是 305）→ mV=raw*3125//10000。
+- 首次 SOC 计算等待 ≤2s（官方 5s），超时软降级——运行期每 2s 的 UI 刷新自愈。
+- voice_bridge 电量区重画前先清矩形（字串变短不清会留 "%" 残影）。
+
 ## ES8311 录音初始化（voice_stream.py）
 
 寄存器序 1:1 复刻 esp_codec_dev 1.6.2 的 `es8311_open → set_fs(16k/16bit/I2S) →
