@@ -16,7 +16,7 @@ import gc
 import os
 import time
 from machine import Pin, SPI, ADC, reset
-from config import APP_DEFAULT, STREAM_IP, STREAM_PORT, STREAM_TOKEN
+from config import APP_DEFAULT
 from st7789_direct import ST7789Direct
 from chinese_font import draw_string_cn
 import keyinput
@@ -57,6 +57,14 @@ def current_app():
     return APP_DEFAULT
 
 
+def read_target_valid():
+    """/target.txt 存在且合法 = 已完成过主机选择."""
+    try:
+        return open("/target.txt").read().strip() in ("mac", "pc")
+    except Exception:
+        return False
+
+
 def read_target():
     try:
         with open("/target.txt") as f:
@@ -77,100 +85,48 @@ def write_target(t):
 
 
 def select_target(display, adc):
-    """§七十 启动选主机 (花名册版): 停住等待用户选择, 只允许在线设备.
-    页面状态: 连 WiFi → 拉花名册 → 列表选择(UP/DOWN/OK) → TSET 声明 + 持久化.
-    失败/空列表: 显示原因, 按 OK 重试 (永不进应用, 直到选定在线主机)."""
-    from wifi_manager import WiFiManager
-    wifi = WiFiManager()
-    while True:
-        # 1) WiFi
+    """§六十八 启动选主机: 停住等待用户选择 (不设超时) ——
+    UP/DOWN 切 Mac/Windows, OK 确认才继续; 高亮上次连接 (/target.txt)."""
+    targets = [("mac", "Mac"), ("pc", "Windows")]
+    idx = 0
+    for i, (t, _) in enumerate(targets):
+        if t == read_target():
+            idx = i
+            break
+    prev = targets[idx][1]
+
+    def render():
         display.fill(C_BG)
         display.fill_rect(0, 0, 240, 36, C_BAR)
         draw_string_cn(display, "连接哪台主机?", 8, 10, C_WHITE, C_BAR)
-        draw_string_cn(display, "正在连接 WiFi...", 8, 120, C_GREY, C_BG)
-        ok = False
-        try:
-            ok = wifi.connect(timeout=8)
-        except Exception:
-            pass
-        if not ok:
-            _wait_retry(display, adc, "WiFi 未连接", "检查路由器后重试")
-            continue
-        # 2) 花名册
-        draw_string_cn(display, "查询在线主机...", 8, 120, C_GREY, C_BG)
-        r = rqst_roster()
-        if r is None:
-            _wait_retry(display, adc, "查询主机列表失败", "服务器无响应, 重试")
-            continue
-        cur_target, roster = r
-        if not roster:
-            _wait_retry(display, adc, "暂无在线主机", "主机开机后按 OK 重试")
-            continue
-        # 3) 列表选择
-        idx = 0
-        for i, (tag, _, _) in enumerate(roster):
-            if tag == (cur_target or read_target()):
-                idx = i
+        for i, (_, label) in enumerate(targets):
+            cur = "▶" if i == idx else "  "
+            color = C_GREEN if i == idx else C_WHITE
+            draw_string_cn(display, cur + " " + label, 40, 90 + i * 34, color, C_BG)
+        draw_string_cn(display, "上下选 · OK 确认连接", 8, 200, C_GREY, C_BG)
+        draw_string_cn(display, "上次: " + prev, 8, 230, C_YELLOW, C_BG)
+        draw_string_cn(display, "ADC:%d" % keyinput.last_mv, 150, 230, C_GREY, C_BG)
+
+    render()
+    last_btn = None
+    last_t = 0
+    while True:
+        btn = read_btn(adc)
+        if btn != last_btn and time.ticks_diff(time.ticks_ms(), last_t) > 120:
+            last_t = time.ticks_ms()
+            if btn == "UP":
+                idx = (idx - 1) % len(targets)
+                render()
+            elif btn == "DOWN":
+                idx = (idx + 1) % len(targets)
+                render()
+            elif btn == "OK":
                 break
-        items = roster + [(None, "↻ 刷新列表", "")]
-        picked = None
-        last_btn = None
-        last_t = 0
-        MAX_ROWS = 7
-        while picked is None:
-            display.fill(C_BG)
-            display.fill_rect(0, 0, 240, 36, C_BAR)
-            draw_string_cn(display, "连接哪台主机?", 8, 10, C_WHITE, C_BAR)
-            # 滚动窗口: 保证选中项可见 (bugbot: 超一屏时选中项在屏外)
-            start = 0 if idx < MAX_ROWS else idx - MAX_ROWS + 1
-            y = 60
-            for i in range(start, min(start + MAX_ROWS, len(items))):
-                tag, host, os_name = items[i]
-                cur = "▶" if i == idx else " "
-                color = C_GREEN if i == idx else C_WHITE
-                label = host[:12] + ("" if os_name == "" else " · " + ("Mac" if os_name == "macos" else os_name[:6]))
-                mark = ("↑" if start > 0 else " ") if i == start else (("↓" if start + MAX_ROWS < len(items) else " ") if i == start + MAX_ROWS - 1 else " ")
-                draw_string_cn(display, cur + " " + label, 8, y, color, C_BG)
-                if mark != " ":
-                    draw_string_cn(display, mark, 220, y, C_YELLOW, C_BG)
-                y += 30
-            draw_string_cn(display, "上下选 · OK 确认", 8, 296, C_GREY, C_BAR)
-            btn = read_btn(adc)
-            if btn != last_btn and time.ticks_diff(time.ticks_ms(), last_t) > 120:
-                last_t = time.ticks_ms()
-                if btn == "UP":
-                    idx = (idx - 1) % len(items)
-                elif btn == "DOWN":
-                    idx = (idx + 1) % len(items)
-                elif btn == "OK":
-                    picked = items[idx]
-                last_btn = btn
-            time.sleep_ms(20)
-        tag, host, _ = picked
-        if tag is None:      # 刷新
-            continue
-        # 4) 声明 + 持久化 (bugbot: 失败不假装已连, 回列表重选)
-        draw_string_cn(display, "连接 %s..." % host[:12], 8, 130, C_YELLOW, C_BG)
-        if tset_target(tag):
-            write_target(tag)
-            draw_string_cn(display, "已连接 %s   " % host[:10], 8, 130, C_GREEN, C_BG)
-            time.sleep_ms(800)
-            return tag
-        draw_string_cn(display, "连接失败, 重试 ", 8, 130, C_RED, C_BG)
-        time.sleep_ms(1200)
-        continue
-
-
-def _wait_retry(display, adc, title, hint):
-    display.fill(C_BG)
-    display.fill_rect(0, 0, 240, 36, C_BAR)
-    draw_string_cn(display, title, 8, 10, C_WHITE, C_BAR)
-    draw_string_cn(display, hint, 8, 120, C_GREY, C_BG)
-    draw_string_cn(display, "按 OK 重试", 8, 160, C_YELLOW, C_BG)
-    while read_btn(adc) != "OK":
-        time.sleep_ms(30)
-    while read_btn(adc) is not None:   # 等松开
-        time.sleep_ms(30)
+            last_btn = btn
+        time.sleep_ms(20)
+    t = targets[idx][0]
+    write_target(t)
+    return t
 
 
 def splash(display, adc, secs=2):
@@ -241,8 +197,12 @@ def main():
     except Exception:
         pass
 
-    # §六十八补3: 开机先停在选择页, 用户按 OK 确认连接哪台主机 (不设超时)
-    select_target(display, adc)
+    # §七十两阶段: 无 /target.txt → 选择页, 选完 reset(新进程干净内存直进 app);
+    # 已有 → 跳过选择页. (选择页+OTA+加载应用同进程会内存不足, app 崩回菜单)
+    if not read_target_valid():
+        select_target(display, adc)
+        reset()                      # 选择完成: 干净重启进 app 阶段
+    # app 阶段 (target 已定)
 
     menu_requested = splash(display, adc)
     if not menu_requested and "menu.flag" in os.listdir("/"):
